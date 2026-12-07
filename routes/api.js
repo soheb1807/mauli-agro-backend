@@ -97,6 +97,13 @@ router.get("/dashboard", auth, async (req, res) => {
     );
     const expenses = await Expense.find(dateFilter).populate("tractor");
     const transactions = await Transaction.find(dateFilter);
+    const serviceRates = await ServiceRate.find();
+
+    // Map serviceName -> unitLabel ("तास" or "एकर")
+    const serviceUnitMap = {};
+    serviceRates.forEach((r) => {
+      serviceUnitMap[r.serviceName] = r.unitLabel || "तास";
+    });
 
     const totalBilling = workLogs.reduce((sum, w) => sum + w.totalBill, 0);
     const totalCashReceived = transactions
@@ -121,7 +128,7 @@ router.get("/dashboard", auth, async (req, res) => {
     const totalExpense = totalDiesel + totalMaintenance + totalSalaryPaid;
     const netProfit = totalBilling - totalExpense;
 
-    // 3. Tractor-wise Breakdown
+    // 3. Tractor-wise Breakdown with Admin-set Hour & Acre Diesel Limits
     const tractors = await Tractor.find();
     const tractorStats = tractors.map((t) => {
       const tWorks = workLogs.filter(
@@ -133,6 +140,19 @@ router.get("/dashboard", auth, async (req, res) => {
 
       const income = tWorks.reduce((s, w) => s + w.totalBill, 0);
       const hours = tWorks.reduce((s, w) => s + w.hoursOrUnits, 0);
+
+      // Separate Taas (Hours) and Acre work based on ServiceRate unitLabel
+      let totalHoursWork = 0;
+      let totalAcresWork = 0;
+      tWorks.forEach((w) => {
+        const unit = serviceUnitMap[w.serviceType] || "तास";
+        if (unit.includes("एकर")) {
+          totalAcresWork += w.hoursOrUnits;
+        } else {
+          totalHoursWork += w.hoursOrUnits;
+        }
+      });
+
       const dieselAmt = tExpenses
         .filter((e) => e.category === "Diesel")
         .reduce((s, e) => s + e.amount, 0);
@@ -143,8 +163,22 @@ router.get("/dashboard", auth, async (req, res) => {
         .filter((e) => e.category === "Maintenance")
         .reduce((s, e) => s + e.amount, 0);
 
+      const dieselPerHourLimit = t.dieselPerHour ?? 6;
+      const dieselPerAcreLimit = t.dieselPerAcre ?? 5;
+
+      // Expected max diesel allowed for the work done by this tractor
+      const expectedMaxDiesel =
+        totalHoursWork * dieselPerHourLimit +
+        totalAcresWork * dieselPerAcreLimit;
+
       const avgDieselPerUnit =
         hours > 0 ? Number((dieselLiters / hours).toFixed(2)) : 0;
+
+      // Alert only if actual diesel exceeds admin's configured limit
+      const isHighDiesel =
+        hours > 0
+          ? dieselLiters > expectedMaxDiesel
+          : dieselLiters > dieselPerHourLimit;
 
       return {
         tractorId: t._id,
@@ -153,8 +187,14 @@ router.get("/dashboard", auth, async (req, res) => {
         totalHoursRun: t.totalHoursRun || 0,
         nextServiceHour: t.nextServiceHour || 250,
         insuranceExpiry: t.insuranceExpiry,
+        dieselPerHour: dieselPerHourLimit,
+        dieselPerAcre: dieselPerAcreLimit,
+        expectedMaxDiesel: Number(expectedMaxDiesel.toFixed(2)),
+        isHighDiesel,
         income,
         hours,
+        totalHoursWork,
+        totalAcresWork,
         dieselAmt,
         dieselLiters,
         avgDieselPerUnit,
@@ -216,8 +256,48 @@ router.get("/tractors", auth, async (req, res) => {
 
 router.post("/tractors", auth, async (req, res) => {
   try {
-    const tractor = await Tractor.create(req.body);
+    const {
+      name,
+      number,
+      nextServiceHour,
+      insuranceExpiry,
+      dieselPerHour,
+      dieselPerAcre,
+    } = req.body;
+
+    const tractor = await Tractor.create({
+      name,
+      number,
+      nextServiceHour: nextServiceHour ? Number(nextServiceHour) : 250,
+      insuranceExpiry: insuranceExpiry || undefined,
+      dieselPerHour:
+        dieselPerHour !== undefined && dieselPerHour !== ""
+          ? Number(dieselPerHour)
+          : 6,
+      dieselPerAcre:
+        dieselPerAcre !== undefined && dieselPerAcre !== ""
+          ? Number(dieselPerAcre)
+          : 5,
+    });
     res.status(201).json(tractor);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// Update Diesel Limits (1 Taas & 1 Acre) for an existing tractor from Setup
+router.put("/tractors/:id/diesel-limits", auth, async (req, res) => {
+  try {
+    const { dieselPerHour, dieselPerAcre } = req.body;
+    const tractor = await Tractor.findByIdAndUpdate(
+      req.params.id,
+      {
+        dieselPerHour: Number(dieselPerHour),
+        dieselPerAcre: Number(dieselPerAcre),
+      },
+      { new: true },
+    );
+    res.json({ message: "डिझेल मर्यादा अपडेट झाली", tractor });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
